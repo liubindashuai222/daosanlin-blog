@@ -1,0 +1,88 @@
+x-logging: &rotating-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-daosanlin_blog}
+      MYSQL_USER: ${MYSQL_USER:-blog}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 设置 MYSQL_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --innodb-buffer-pool-size=128M
+      - --innodb-log-buffer-size=16M
+      - --max-connections=30
+      - --temptable-max-ram=32M
+      - --temptable-max-mmap=0
+      - --performance-schema=OFF
+    volumes:
+      - mysql_data:/var/lib/mysql
+    mem_limit: 768m
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP --host=127.0.0.1
+          --user="$${MYSQL_USER}" --database="$${MYSQL_DATABASE}"
+          --execute='SELECT 1' >/dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 45s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *rotating-logs
+
+  api:
+    image: daosanlin-blog-api:${BLOG_IMAGE_TAG:-local}
+    build:
+      context: .
+      dockerfile: deploy/api.Dockerfile
+    environment:
+      MYSQL_DSN: ${MYSQL_USER:-blog}:${MYSQL_PASSWORD:?请在 .env 设置 MYSQL_PASSWORD}@tcp(db:3306)/${MYSQL_DATABASE:-daosanlin_blog}?parseTime=true&loc=UTC&charset=utf8mb4
+      UPLOAD_DIR: /data/uploads
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?请在 .env 设置 ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 .env 设置 ADMIN_PASSWORD}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    stop_grace_period: 15s
+    logging: *rotating-logs
+
+  web:
+    image: daosanlin-blog-web:${BLOG_IMAGE_TAG:-local}
+    build:
+      context: .
+      dockerfile: deploy/web.Dockerfile
+    ports:
+      - "127.0.0.1:18080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1/ && wget -q -O /dev/null http://127.0.0.1/api/health
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    logging: *rotating-logs
+
+volumes:
+  mysql_data:
+  uploads:

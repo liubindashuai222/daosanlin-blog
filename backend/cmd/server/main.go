@@ -1,63 +1,117 @@
 package main
 
 import (
-	"encoding/json"
-	"log"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 )
 
-type Post struct {
-	ID        int       `json:"id,omitempty"`
-	Title     string    `json:"title,omitempty"`
-	CreatedAt time.Time `json:"created_at,omitempty"`
-	Summary   string    `json:"summary,omitempty"`
+type config struct {
+	mysqlDSN     string
+	uploadDir    string
+	adminEmail   string
+	adminPass    string
+	secureCookie bool
 }
 
-func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(data); err != nil {
-		log.Printf("write json error: %v", err)
+func loadConfig() (config, error) {
+	cfg := config{
+		mysqlDSN:   os.Getenv("MYSQL_DSN"),
+		uploadDir:  os.Getenv("UPLOAD_DIR"),
+		adminEmail: os.Getenv("ADMIN_EMAIL"),
+		adminPass:  os.Getenv("ADMIN_PASSWORD"),
 	}
-
+	if cfg.mysqlDSN == "" {
+		return config{}, errors.New("MYSQL_DSN is required")
+	}
+	if cfg.uploadDir == "" {
+		cfg.uploadDir = "bin/uploads"
+	}
+	if raw := os.Getenv("COOKIE_SECURE"); raw != "" {
+		secure, err := strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, errors.New("COOKIE_SECURE must be a boolean")
+		}
+		cfg.secureCookie = secure
+	}
+	if cfg.adminEmail != "" || cfg.adminPass != "" {
+		cfg.adminEmail = normalizeEmail(cfg.adminEmail)
+		if cfg.adminEmail == "" || cfg.adminEmail == seedEmail || !validPassword(cfg.adminPass) {
+			return config{}, errors.New("set ADMIN_EMAIL to a valid address and ADMIN_PASSWORD to 8–72 bytes, or leave both unset")
+		}
+	}
+	return cfg, nil
 }
 
 func main() {
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ok",
-			"site":   "道三林随笔",
-			"time":   time.Now().Format(time.RFC3339),
-		})
-	})
-
-	mux.HandleFunc("GET /api/posts", func(w http.ResponseWriter, r *http.Request) {
-		posts := []Post{
-			{
-				ID:        1,
-				Title:     "你好,道三林随笔",
-				Summary:   "从零搭建个人博客的第一篇文章,用 go 标准库写出第一个 JSON API",
-				CreatedAt: time.Now(),
-			},
-			{
-				ID:        2,
-				Title:     "Go 原生 net/http 入门笔",
-				Summary:   "理解 ServeMux、ResponseWriter、Request 以及 JSON 序列化。",
-				CreatedAt: time.Now(),
-			},
-		}
-
-		writeJSON(w, http.StatusOK, map[string]any{
-			"total": len(posts),
-			"items": posts,
-		})
-	})
-	addr := ":8080"
-	log.Printf("server listening on http://localhost%s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := run(logger); err != nil {
+		logger.Error("server stopped", "reason", err.Error())
+		os.Exit(1)
 	}
+}
+
+func run(logger *slog.Logger) error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	startup, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelStartup()
+	store, err := openStore(startup, cfg.mysqlDSN)
+	if err != nil {
+		logOperationError(logger, "connect to MySQL", err)
+		return errors.New("could not connect to MySQL")
+	}
+	defer store.db.Close()
+	if err := store.initialize(startup, cfg.adminEmail, cfg.adminPass); err != nil {
+		logOperationError(logger, "initialize database", err)
+		if errors.Is(err, errAdminAlreadyAuthor) {
+			return err
+		}
+		return errors.New("could not initialize the database")
+	}
+	uploads, err := openUploadStorage(cfg.uploadDir)
+	if err != nil {
+		logOperationError(logger, "initialize upload directory", err)
+		return errors.New("could not initialize UPLOAD_DIR")
+	}
+
+	app := application{store: store, uploads: uploads, secureCookie: cfg.secureCookie, logger: logger}
+	server := &http.Server{
+		Addr:              ":8080",
+		Handler:           app.routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       35 * time.Second,
+		WriteTimeout:      40 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Info("server listening", "address", server.Addr)
+		serveErr <- server.ListenAndServe()
+	}()
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("listen on %s: %w", server.Addr, err)
+		}
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			return fmt.Errorf("shut down server: %w", err)
+		}
+	}
+	return nil
 }
