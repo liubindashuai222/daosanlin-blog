@@ -1,7 +1,12 @@
 .DS_Store
 .env
+.env.*
+!.env.example
 *.log
 node_modules/
 dist/
 backend/bin/
 __debug_bin*
+/backups/
+/uploads/
+/backend/uploads/

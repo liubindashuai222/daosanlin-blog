@@ -1,0 +1,8 @@
+**
+!backend/
+!backend/**
+**/.env*
+**/.DS_Store
+backend/bin/
+backend/uploads/
+backend/**/__debug_bin*
